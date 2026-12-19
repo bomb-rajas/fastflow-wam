@@ -117,7 +117,7 @@ ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS
 
 Elapsed time is from one run on the development machine; it is the only line that varies between runs (the rest was identical across two runs with the same seed). The script exits 0 when the assertion passes.
 
-Test suite: `.venv/bin/python -m pytest -q -rs` gave `77 passed, 2 skipped in 18.53s` with no dataset folder (the two real-data tests skip). Smoke: `.venv/bin/python scripts/smoke.py` exited 0 with `ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS`.
+Test suite: `.venv/bin/python -m pytest -q -rs` gave `77 passed, 2 skipped in 18.53s` in a venv with the `data` extra (pyarrow) and no dataset folder (the two real-data tests skip). A fresh clone with only the quickstart's `.[dev]` gave `68 passed, 2 skipped`: the pyarrow-dependent tests skip silently, so install `.[dev,data]` for the full count. Smoke: `.venv/bin/python scripts/smoke.py` exited 0 with `ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS`.
 
 Action-chunk heads too slow for the smoke budget are compared by `.venv/bin/python scripts/heads_compare.py` (same data, seed and metric; no assert). Output from one CPU run:
 
