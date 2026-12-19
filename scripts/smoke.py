@@ -9,6 +9,7 @@ import torch  # noqa: E402
 
 from fastflow_wam.data.synthetic import make_dataset, bimodal_modes, H, D_MAX  # noqa: E402
 from fastflow_wam.eval.metrics import mode_coverage, wilson_ci  # noqa: E402
+from fastflow_wam.models.ddpm_head import DDPMHead  # noqa: E402
 from fastflow_wam.models.heads import FlowMatchingHead, L2Head  # noqa: E402
 
 SEED = 0
@@ -52,6 +53,7 @@ def main():
     heads = {
         "L2 (direct regression)": (L2Head(obs_dim=4, H=H, D=D_MAX).to(DEVICE), False),
         f"flow matching (Euler, {SAMPLE_STEPS} steps)": (FlowMatchingHead(obs_dim=4, H=H, D=D_MAX).to(DEVICE), True),
+        f"DDPM (eps-pred, DDIM eta=1, {SAMPLE_STEPS} steps)": (DDPMHead(obs_dim=4, H=H, D=D_MAX).to(DEVICE), True),
     }
     rows = {}
     for name, (head, is_flow) in heads.items():

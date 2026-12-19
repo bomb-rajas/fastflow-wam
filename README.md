@@ -34,17 +34,17 @@ Status: **done** = code written and a passing test covers it; **planned** = not 
 | Area | Feature | Status |
 |---|---|---|
 | Primitives | Sinusoidal time embedding | done (`tests/test_primitives.py`) |
-| Primitives | MHA + RoPE + KV cache (verified vs non-cached) | planned |
+| Primitives | MHA + RoPE + KV cache (verified vs non-cached) | done (`tests/test_attention.py`) |
 | Primitives | RMSNorm / SwiGLU | planned |
 | Primitives | ViT patchifier | planned |
 | Models | Learned per-embodiment conditioner (ID embedding) | done (`tests/test_conditioner.py`) |
 | Models | Velocity network `v(x_t, t, cond)` (MLP, not DiT) | done (`tests/test_masking.py`, `tests/test_flow.py`) |
-| Models | AdaLN-Zero DiT action expert | planned |
+| Models | AdaLN-Zero DiT action expert (2 blocks, zero-init gates; flow-matching head; no VLM or temporal ensembling) | done (`tests/test_dit.py`) |
 | Action heads | Plain L2 regression | done (`tests/test_masking.py`, `tests/test_flow.py`) |
 | Action heads | Flow matching (OT path, u = x1 - x0, logit-normal t, Euler) | done (`tests/test_flow.py`, `tests/test_masking.py`) |
 | Action heads | Flow matching Heun sampler | planned |
-| Action heads | DDPM / DDIM | planned |
-| Action heads | Discrete AR action tokens | planned |
+| Action heads | DDPM (eps-prediction, T=100 linear schedule) with DDIM sampler (eta 0 and 1) | done (`tests/test_ddpm.py`) |
+| Action heads | Discrete AR action tokens (256 uniform bins, causal, KV-cached sampling) | done (`tests/test_ar_tokens.py`) |
 | Cross-embodiment | Pad to D_max with binary `action_mask` on noise, loss and targets (exact zero grad on inactive dims) | done (`tests/test_masking.py`) |
 | Cross-embodiment | Conditioning ablations (naive pad / soft prompts / separate stems) | planned |
 | Cross-embodiment | Per-embodiment normalization | planned |
@@ -91,17 +91,31 @@ L2 baseline: its coverage of 0.000 is by construction, not a general finding. Th
 device=cpu seed=0 torch=2.16.0 steps=3000 batch=256 tol=0.15
   trained L2 (direct regression): final batch loss 0.3881
   trained flow matching (Euler, 16 steps): final batch loss 0.1507
+  trained DDPM (eps-pred, DDIM eta=1, 16 steps): final batch loss 0.0650
 
 head                                       mode_cov  mean_dist    obs_ok   Wilson95 CI (obs)
 L2 (direct regression)                        0.000     0.5662     0/256      [0.000, 0.015]
 flow matching (Euler, 16 steps)               0.996     0.0654   243/256      [0.915, 0.970]
-elapsed 8.1s
+DDPM (eps-pred, DDIM eta=1, 16 steps)         0.996     0.0520   212/256      [0.777, 0.869]
+elapsed 23.5s
 ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS
 ```
 
 Elapsed time is from one run on the development machine; it is the only line that varies between runs (the rest was identical across two runs with the same seed). The script exits 0 when the assertion passes.
 
-Test suite: `.venv/bin/python -m pytest -q -rs` gave `35 passed, 2 skipped in 5.46s` with no dataset folder (the two real-data tests skip). With `FASTFLOW_DATASETS=<folder with both datasets> .venv/bin/python -m pytest -q` it gave `37 passed in 5.14s`. Smoke: `.venv/bin/python scripts/smoke.py` exited 0 with `ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS`.
+Test suite: `.venv/bin/python -m pytest -q -rs` gave `70 passed, 2 skipped in 13.93s` with no dataset folder (the two real-data tests skip). Smoke: `.venv/bin/python scripts/smoke.py` exited 0 with `ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS`.
+
+Action-chunk heads too slow for the smoke budget are compared by `.venv/bin/python scripts/heads_compare.py` (same data, seed and metric; no assert). Output from one CPU run:
+
+```
+device=cpu seed=0 torch=2.16.0 steps=3000 batch=256 tol=0.15
+head                                           mode_cov  mean_dist    obs_ok   Wilson95 CI (obs)
+  trained DiT flow matching (Euler, 16 steps): final batch loss 0.1363
+DiT flow matching (Euler, 16 steps)               0.996     0.0290   255/256      [0.978, 0.999]
+  trained AR action tokens (256 bins, KV-cached sampling): final batch loss 2.3796
+AR action tokens (256 bins, KV-cached sampling)    0.990     0.0683   186/256      [0.669, 0.778]
+elapsed 343.0s
+```
 
 ## Real data
 
