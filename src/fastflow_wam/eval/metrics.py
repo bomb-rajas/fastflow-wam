@@ -33,3 +33,11 @@ def mode_coverage(samples: np.ndarray, modes: np.ndarray, mask: np.ndarray, tol:
         "obs_ok_k": int((nearest < tol).all(axis=1).sum()),
         "obs_n": int(nearest.shape[0]),
     }
+
+
+def draw_rmse(samples: np.ndarray, gt: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Per-draw RMSE over active elements: samples [N,K,H,D], gt [N,H,D], mask [N,D] bool -> [N,K]."""
+    m = mask.astype(float)[:, None, None, :]
+    se = ((samples - gt[:, None]) ** 2) * m
+    n_el = gt.shape[1] * mask.sum(-1)
+    return np.sqrt(se.sum(axis=(2, 3)) / n_el[:, None])

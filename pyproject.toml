@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+data = ["pyarrow>=14"]  # only for fastflow_wam.data.lerobot_state
 
 [tool.setuptools.packages.find]
 where = ["src"]
