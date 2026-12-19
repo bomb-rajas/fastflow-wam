@@ -52,7 +52,9 @@ Status: **done** = code written and a passing test covers it; **planned** = not 
 | World-action | Dual timestep (t_video, t_action) | planned |
 | Data | Synthetic bimodal two-embodiment dataset (6-DoF / 7-DoF padded to 7) | done (`tests/test_data_eval.py`) |
 | Data | LeRobotDataset v3 adapter, state-only (SO-101, episode split, train-only normalisation) | done (`tests/test_lerobot_state.py`) |
-| Data | LeRobotDataset v3 adapter, images / multi-task | planned |
+| Data | LeRobotDataset v3 adapter, single-camera video frames (ffmpeg decode, 64x64 cache) | done (`tests/test_video.py`, `tests/test_lerobot_state.py`) |
+| Data | LeRobotDataset v3 adapter, multi-task | planned |
+| Models | Small conv image encoder (4x4 patchify stem, not ViT+RoPE) | done (`tests/test_vision.py`) |
 | Data | RLDS manifest adapter | planned |
 | Data | Temperature mixture sampler p_i ∝ N_i^alpha · w_i | planned |
 | Training | AMP, grad accumulation, checkpointing | planned |
@@ -63,6 +65,7 @@ Status: **done** = code written and a passing test covers it; **planned** = not 
 | Eval | Wilson 95% CI | done (`tests/test_data_eval.py`) |
 | Eval | Mode coverage and mean distance to nearest mode | done (`tests/test_data_eval.py`) |
 | Eval | Per-draw chunk RMSE over active dims (mean-of-K, best-of-K) | done (`tests/test_rmse.py`) |
+| Eval | Draw-based multimodality excess vs matched-spread Gaussian (flow draws only) | done (`tests/test_multimodal.py`) |
 | Eval | Two-proportion z, McNemar, bootstrap | planned |
 | Eval | Power-analysis CLI | planned |
 | Eval | Latency / VRAM profiler | planned |
@@ -98,57 +101,101 @@ ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS
 
 Elapsed time is from one run on the development machine; it is the only line that varies between runs (the rest was identical across two runs with the same seed). The script exits 0 when the assertion passes.
 
-Test suite: `.venv/bin/python -m pytest -q -rs` gave `23 passed in 3.26s` on the development machine, 0 skipped (the real-data test ran because the data is present).
+Test suite: `.venv/bin/python -m pytest -q -rs` gave `35 passed, 2 skipped in 5.46s` with no dataset folder (the two real-data tests skip). With `FASTFLOW_DATASETS=<folder with both datasets> .venv/bin/python -m pytest -q` it gave `37 passed in 5.14s`. Smoke: `.venv/bin/python scripts/smoke.py` exited 0 with `ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS`.
 
 ## Real data
 
-Dataset: [`lerobot/svla_so101_pickplace`](https://huggingface.co/datasets/lerobot/svla_so101_pickplace), license apache-2.0. LeRobot v3.0 format, SO-101 arm, 6 joints with values within about ±100 (gripper 0..100), consistent with the LeRobot normalized range; physical unit unconfirmed. 50 episodes, 11939 frames, 30 fps, one task. Data is gitignored under `data/`.
+Two LeRobot v3.0 datasets, each trained as its own run with its own embedding id (svla 0, pusht 1). No cross-embodiment training is done. Dataset folders are never committed; they live under `data/<name>` or in the folder passed with `--root`, and the tests read `FASTFLOW_DATASETS` when it is set.
 
-Download (needs the `hf` CLI, and `pyarrow` from the `data` extra):
+- [`lerobot/svla_so101_pickplace`](https://huggingface.co/datasets/lerobot/svla_so101_pickplace), apache-2.0. SO-101 arm, 6 active dims (padded to 7), 50 episodes, 11939 frames, 30 fps. Camera used: `observation.images.up` (640x480 AV1). Joint unit unconfirmed (values within about ±100, gripper 0..100).
+- [`lerobot/pusht`](https://huggingface.co/datasets/lerobot/pusht), 2-D action (padded to 7), 206 episodes, 25650 frames, 10 fps. Camera: `observation.image` (96x96 AV1). Action units and the names motor_0/motor_1 are placeholders, unconfirmed.
+
+Download (neither command was run in this session; local copies of both datasets were used):
 
 ```bash
-hf download lerobot/svla_so101_pickplace --repo-type dataset --include "data/*" --include "meta/*" --local-dir data/svla_so101_pickplace
+hf download lerobot/svla_so101_pickplace --repo-type dataset --include "data/*" --include "meta/*" --include "videos/observation.images.up/*" --local-dir data/svla_so101_pickplace
+hf download lerobot/pusht --repo-type dataset --local-dir data/pusht
 .venv/bin/pip install -e '.[data]'
 ```
 
-Run (state-only: no images; CPU; about 15 s here):
+Image mode decodes the mp4 with the `ffmpeg` binary (PATH, then `/opt/homebrew/bin`, `/usr/local/bin`); no Python video package is added. Frames are area-downscaled to 64x64 (aspect not kept), cached as uint8 `.npy` under `data/cache/`, and the decoded frame count is asserted equal to `total_frames` in `meta/info.json`. The encoder is a 4x4 stride-4 patchify conv plus two stride-2 convs and a linear map to 128 dims (`src/fastflow_wam/models/vision.py`), trained end-to-end with each head.
+
+Commands (each row of the table below is one of these, with 3 seeds):
 
 ```bash
-.venv/bin/python scripts/train_real.py
+.venv/bin/python scripts/train_real.py --dataset svla_so101_pickplace --obs state --steps 3000 --seeds 0 1 2
+.venv/bin/python scripts/train_real.py --dataset svla_so101_pickplace --obs state --steps 800 --seeds 0 1 2
+.venv/bin/python scripts/train_real.py --dataset svla_so101_pickplace --obs image --steps 800 --seeds 0 1 2
+.venv/bin/python scripts/train_real.py --dataset pusht --obs state --steps 3000 --seeds 0 1 2
+.venv/bin/python scripts/train_real.py --dataset pusht --obs state --steps 800 --seeds 0 1 2
+.venv/bin/python scripts/train_real.py --dataset pusht --obs image --steps 800 --seeds 0 1 2
 ```
 
-Output from the run on the development machine:
+Results, 3 seeds (0, 1, 2). Normalised chunk RMSE on held-out episodes (svla: 10 of 50 episodes; pusht: 41 of 206; split by whole episodes, seed 0), lower is better. Std is ddof=1 over training seeds only. The table is hand-summarised from the blocks below; the blocks are verbatim output of `scripts/train_real.py` (the logs are in a scratch folder and are not committed).
+
+| dataset | obs | steps | flow mean-of-K | L2 | flow best-of-K (oracle) | lower mean-of-K | multimodality excess |
+|---|---|---|---|---|---|---|---|
+| svla | state | 3000 | 0.2859 ± 0.0061 | 0.1857 ± 0.0017 | 0.1622 ± 0.0018 | L2 (3/3) | +0.345 ± 0.025 |
+| svla | state | 800 | 0.3407 ± 0.0075 | 0.2004 ± 0.0016 | 0.2069 ± 0.0023 | L2 (3/3) | +0.285 ± 0.020 |
+| svla | image (up) | 800 | 0.3279 ± 0.0115 | 0.1943 ± 0.0035 | 0.1987 ± 0.0049 | L2 (3/3) | +0.231 ± 0.020 |
+| pusht | state | 3000 | 0.5320 ± 0.0036 | 0.3799 ± 0.0034 | 0.2490 ± 0.0026 | L2 (3/3) | +0.347 ± 0.003 |
+| pusht | state | 800 | 0.5630 ± 0.0073 | 0.3871 ± 0.0062 | 0.2659 ± 0.0024 | L2 (3/3) | +0.327 ± 0.001 |
+| pusht | image (96→64) | 800 | 0.5421 ± 0.0508 | 0.3209 ± 0.0058 | 0.2679 ± 0.0184 | L2 (3/3) | +0.281 ± 0.007 |
+
+Seed 0, svla state 3000 (the original README run, reproduced exactly): flow 0.2875, L2 0.1867, mean of the 8 flow draws 0.2237, best-of-K 0.1611.
+
+Verbatim "over 3 seeds" blocks (copied from the six runs; the per-seed lines above each block are in the logs):
 
 ```
-data=svla_so101_pickplace H=8 K=8 sample_steps=16 seed=0 batch=256 lr=0.002 budget=50s/head
-train windows=9480 (40 episodes) val windows=2109 (10 held-out episodes)
-train steps run: flow 3000/3000 (last loss 0.1246), L2 3000/3000 (last loss 0.0369)
-
-normalised chunk RMSE (val)             flow        L2
-mean over K=8 draws                   0.2875    0.1867
-RMSE of mean of K=8 draws             0.2237         -
-best-of-K=8 (oracle)                  0.1611         -
-
-per-joint RMSE (val)                    flow        L2
-  shoulder_pan                        0.1890    0.1275
-  shoulder_lift                       0.2544    0.1932
-  elbow_flex                          0.2503    0.1883
-  wrist_flex                          0.4005    0.2811
-  wrist_roll                          0.1854    0.1165
-  gripper                             0.6427    0.3747
-
-lower mean-of-K RMSE: L2
-elapsed 15.0s
+## svla_state_3000
+over 3 seeds (mean+-std, ddof=1):
+  flow mean-of-K 0.2859+-0.0061   L2 0.1857+-0.0017   flow best-of-K 0.1622+-0.0018
+  multimodality excess(median) +0.345+-0.025
+  lower mean-of-K RMSE per seed: 0:L2, 1:L2, 2:L2
+## svla_state_800
+over 3 seeds (mean+-std, ddof=1):
+  flow mean-of-K 0.3407+-0.0075   L2 0.2004+-0.0016   flow best-of-K 0.2069+-0.0023
+  multimodality excess(median) +0.285+-0.020
+  lower mean-of-K RMSE per seed: 0:L2, 1:L2, 2:L2
+## svla_image_800
+over 3 seeds (mean+-std, ddof=1):
+  flow mean-of-K 0.3279+-0.0115   L2 0.1943+-0.0035   flow best-of-K 0.1987+-0.0049
+  multimodality excess(median) +0.231+-0.020
+  lower mean-of-K RMSE per seed: 0:L2, 1:L2, 2:L2
+## pusht_state_3000
+over 3 seeds (mean+-std, ddof=1):
+  flow mean-of-K 0.5320+-0.0036   L2 0.3799+-0.0034   flow best-of-K 0.2490+-0.0026
+  multimodality excess(median) +0.347+-0.003
+  lower mean-of-K RMSE per seed: 0:L2, 1:L2, 2:L2
+## pusht_state_800
+over 3 seeds (mean+-std, ddof=1):
+  flow mean-of-K 0.5630+-0.0073   L2 0.3871+-0.0062   flow best-of-K 0.2659+-0.0024
+  multimodality excess(median) +0.327+-0.001
+  lower mean-of-K RMSE per seed: 0:L2, 1:L2, 2:L2
+## pusht_image_800
+over 3 seeds (mean+-std, ddof=1):
+  flow mean-of-K 0.5421+-0.0508   L2 0.3209+-0.0058   flow best-of-K 0.2679+-0.0184
+  multimodality excess(median) +0.281+-0.007
+  lower mean-of-K RMSE per seed: 0:L2, 1:L2, 2:L2
 ```
 
-Protocol: `load_state_chunks` in `src/fastflow_wam/data/lerobot_state.py` splits whole episodes with a seeded permutation (40 train / 10 val). Windows are `observation.state[t]` to `action[t:t+8]`; windows that would cross an episode end are dropped, not padded. Normalisation (per-joint mean/std) is computed from train-split frames only, exposed as `train_norm_stats(root, val_frac, seed)` and applied to both splits. Hyperparameters (H=8, batch 256, lr 2e-3, 3000 steps, 16 Euler steps, K=8) were chosen once, before the run, and were not tuned on the val split. RMSE is in units of the train-split std, over the 6 active dims and all 8 horizon steps. "RMSE of mean of K=8 draws" averages the 8 flow samples into one chunk before scoring. "best-of-K" picks the draw closest to ground truth, so it is an oracle, not a deployable number.
+Multimodality excess: for each val observation, the 8 flow draws are split into two clusters (2-means) and the within-observation variance removed by the split is compared with that of 8 draws from a Gaussian with the same per-dim mean and std, over the active dims only. The Gaussian control depends on the dataset's active dim count: 0.195 on svla (6 dims), 0.246 on pusht (2 dims), constant across seeds. The excess is the median over observations of flow minus Gaussian, so excesses are only comparable within a dataset. It measures the trained flow model's sample distribution, not the data's conditional action distribution: positive excess says the flow draws are more clustered than a Gaussian, not that the demonstrations are multimodal. A data-side control (kNN neighbours in state space) was tried and rejected: on synthetic data it scored a unimodal set (0.908) above a bimodal one (0.886).
+
+Vision (800-step rows only, same budget): on svla, adding the up-camera leaves the gap almost unchanged. L2 goes 0.2004 to 0.1943 (diff 0.006, about 1.7 std of the image runs' spread) and flow goes 0.3407 to 0.3279 (diff 0.013, about 1 std). The flow-minus-L2 gap goes 0.140 to 0.134; L2 still wins all 3 seeds. On pusht, vision helps L2 much more: 0.3871 to 0.3209. Flow barely moves (0.5630 to 0.5421) with a seed std of 0.05, so the gap widens from 0.176 to 0.221. These are 3-seed results on one split; the ranking did not change in any run, so vision does not reverse the L2 advantage here.
+
+Why L2 wins on RMSE here: flow's draws are spread out and best-of-K is much lower than mean-of-K, so the draws contain good actions but any single draw is far from the target. Averaging the 8 draws recovers part of the gap (svla seed 0: 0.2875 to 0.2237) but it stays above L2. The scoring is RMSE of one chunk, which rewards the conditional mean; that favours L2 by construction. A mode-seeking downstream or a coverage metric would score the flow draws differently. Whether the demonstrations are actually multimodal is not established by these runs.
+
+Protocol: `load_chunks` in `src/fastflow_wam/data/lerobot_state.py` splits whole episodes with a seeded permutation (val_frac 0.2, split seed 0). Windows are `observation.state[t]` (plus the camera frame at frame index `t` in image mode) to `action[t:t+8]`; windows that would cross an episode end are dropped. Normalisation (per-dim mean/std) comes from train-split frames only. H=8, batch 256, lr 2e-3, K=8 draws, 16 Euler steps. Hyperparameters were set once before the runs and not tuned on the val split. The 800-step cap was chosen after the first image run hit the 110 s per-head wall-clock guard (flow 997 steps, L2 1071); all runs reported in the table reached their step cap (800/800 or 3000/3000), so the guard truncated nothing. RMSE is in units of the train-split std over active dims and horizon steps. "best-of-K" uses ground truth, so it is an oracle.
 
 Caveats:
-- State-only: the policy sees joint state, not the camera images the dataset also contains.
-- Single task, 50 episodes, 10 of them held out for evaluation: one run, one seed, no confidence intervals.
-- 6 DoF only, so the 7th padded dim is always inactive.
-- No embodiment-transfer claim: all data is one SO-101 arm, and the embedding id is only a placeholder.
-- On this run L2 beats the flow head on every non-oracle row. Averaging the 8 flow draws lowers flow RMSE from 0.2875 to 0.2237 (so part of the gap is per-draw sampling noise), but it stays above L2's 0.1867. Only best-of-K, which uses ground truth, is below L2. We did not test why the remaining gap exists; no hyperparameter search was run.
+- Image mode uses one camera at 64x64 with a small encoder trained from scratch; no augmentation, no pretrained backbone, no tuning.
+- 3 seeds, one fixed episode split, 10 val episodes for svla and 41 for pusht. The std is over training seeds only; the split is not resampled.
+- The 3000-step and 800-step rows are different budgets; the vision comparison uses only the 800-step rows.
+- The pusht image run used 96x96 source frames downscaled to 64x64; the svla image run used the 640x480 source downscaled to 64x64 (aspect not kept).
+- Each dataset is its own run. The embedding id and the padding masks are exercised with D=6 (svla) and D=2 (pusht); cross-embodiment transfer is not tested.
+- Joint and pusht action units are unconfirmed; so is the physical meaning of motor_0/motor_1.
+- Not done: hyperparameter search, longer training, more val samples, a data-side multimodality measure.
+- Single-task datasets; svla uses one camera; pusht has no T-block pose in its state, so state-only pusht runs are information-limited.
 
 ## Layout
 
@@ -156,8 +203,9 @@ Caveats:
 src/fastflow_wam/
   primitives/   sinusoidal time embedding
   models/       conditioner, ChunkMLP velocity net, FlowMatchingHead, L2Head
-  data/         synthetic bimodal dataset; lerobot_state (SO-101 state-only loader)
-  eval/         wilson_ci, mode_coverage, draw_rmse
+  data/         synthetic bimodal dataset; lerobot_state (state, optional camera row map); video (ffmpeg decode + cache)
+  models/vision.py   small conv image encoder
+  eval/         wilson_ci, mode_coverage, draw_rmse, multimodal (draw_split_excess)
 scripts/smoke.py
 scripts/train_real.py
 tests/
