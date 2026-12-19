@@ -1,25 +1,36 @@
 # FastFlow-WAM
 
-Research code for cross-embodiment action heads in Vision-Language-Action / World-Action models; this phase implements a small verified slice (masked multi-embodiment action chunks, L2 and flow-matching heads, mode-coverage evaluation).
+Research code for action heads and world-action models over masked, padded action chunks (D_max = 7). Scope in one line: this is an action / world-action model. There is no language input or language conditioning anywhere in this repo; vision-language backbone work lives in `vla-finetune-lab`, not here.
+
+Cross-embodiment masking (6-DoF and 7-DoF embodiments padded to 7 with a binary mask) is exercised only on the synthetic dataset. Real data (SO-101 and pusht) is single-embodiment per run: each run uses one embedding id and one dataset, and no cross-embodiment transfer is trained or measured.
 
 ## Architecture
 
-Implemented (Phase A):
+Implemented; file list in [Layout](#layout).
 
 ```mermaid
 flowchart LR
-    DS["make_dataset(n, seed)<br/>obs[N,4], action[N,H=4,D=7], mask[N,7], emb_id[N]"] --> OBS["obs MLP"]
+    DS["make_dataset(n, seed) or LeRobot state chunks<br/>obs[N,4 or 6], action[N,H,D_MAX=7], mask[N,7], emb_id[N]"] --> OBS["obs features"]
+    IMG["ImageEncoder (image mode only)<br/>conv stem, 128-d, one camera"] -. concat .-> OBS
     EMB["EmbodimentConditioner<br/>learned per-embodiment embedding"] --> SUM(("+"))
     OBS --> SUM
     SUM --> NET["ChunkMLP v(x_t, t, cond)<br/>inactive dims zeroed in/out"]
+    SUM --> DIT["DiTVelocity v(x_t, t, cond)<br/>tokens = chunk steps, AdaLN-Zero blocks"]
     TIME["sinusoidal t-embedding"] --> NET
+    TIME --> DIT
     NET --> FM["FlowMatchingHead<br/>OT path, u = x1 - x0, logit-normal t, Euler sampler"]
+    DIT --> DFM["DiTFlowHead<br/>same flow loss and sampler, DiT velocity net"]
     NET --> L2["L2Head<br/>masked MSE regression"]
-    FM --> EVAL["mode_coverage / wilson_ci"]
+    FM --> EVAL["draw_rmse / mode_coverage / wilson_ci / McNemar"]
+    DFM --> EVAL
     L2 --> EVAL
 ```
 
-Planned (not implemented): `primitives/` MHA+RoPE+KV cache, RMSNorm/SwiGLU, ViT patchifier, AdaLN-Zero DiT action expert, world-action modes A-D, LeRobot/RLDS adapters, training stack, statistics suite, demo.
+Also implemented and tested, not in the diagram: a DDPM head (eps-prediction, DDIM sampler) and a discrete AR action-token head (causal MHA with KV cache).
+
+World-action models (`src/fastflow_wam/world/`): `JointWAMNet` has an action stream (chunk, own flow time t_a) and a latent stream (future proprioceptive state, Z dims, own flow time t_v) on one shared trunk. Four read-out modes over one checkpoint: A direct readout, B joint denoising, C imagine-then-infer, D forward dynamics (score a candidate chunk by its predicted future latent). Selectors on top of mode A: best-of-16 by latent distance to a goal, and a latent CEM. The latent is the proprioceptive state, not image features. Training uses independent t_a, t_v (dual timestep) or, as an ablation, tied t_v = t_a.
+
+Not implemented: RMSNorm/SwiGLU, ViT patchifier (the image encoder is a conv stem), RLDS adapter, training stack (AMP, DDP, checkpointing), language conditioning.
 
 ## Quickstart
 
@@ -50,6 +61,8 @@ Status: **done** = code written and a passing test covers it; **planned** = not 
 | Cross-embodiment | Per-embodiment normalization | planned |
 | World-action | Modes A (direct readout), B (joint video+action), C (imagine-then-infer), D (action-conditioned latent), best-of-16 and latent CEM selectors; adaptive gate planned | done for A-D and both selectors (`tests/test_world_modes.py`, `tests/test_world_selectors.py`); measured below |
 | World-action | Dual timestep (independent t_video, t_action noise levels, MLP not DiT; t=0 is noise, t=1 is clean) | done (`tests/test_world_dual_timestep.py`); measured below |
+| World-action | Tied-timestep ablation (`--tied-t`: t_video = t_action in training) | done (`tests/test_world_dual_timestep.py`); measured below |
+| Action heads | AdaLN-Zero DiT flow head on real SO-101 state (`scripts/train_real.py --head dit`) | done (`tests/test_train_real_eval.py`); measured below |
 | Data | Synthetic bimodal two-embodiment dataset (6-DoF / 7-DoF padded to 7) | done (`tests/test_data_eval.py`) |
 | Data | LeRobotDataset v3 adapter, state-only (SO-101, episode split, train-only normalisation) | done (`tests/test_lerobot_state.py`) |
 | Data | LeRobotDataset v3 adapter, single-camera video frames (ffmpeg decode, 64x64 cache) | done (`tests/test_video.py`, `tests/test_lerobot_state.py`) |
@@ -66,7 +79,8 @@ Status: **done** = code written and a passing test covers it; **planned** = not 
 | Eval | Mode coverage and mean distance to nearest mode | done (`tests/test_data_eval.py`) |
 | Eval | Per-draw chunk RMSE over active dims (mean-of-K, best-of-K) | done (`tests/test_rmse.py`) |
 | Eval | Draw-based multimodality excess vs matched-spread Gaussian (flow draws only) | done (`tests/test_multimodal.py`) |
-| Eval | Two-proportion z, McNemar, bootstrap | planned |
+| Eval | Exact McNemar test and pooled two-proportion z test | done (`tests/test_significance.py`); McNemar p printed per method in `scripts/wam_modes_compare.py` |
+| Eval | Paired episode-clustered bootstrap CI of the RMSE difference | done in `scripts/wam_modes_compare.py` (no unit test) |
 | Eval | Power-analysis CLI | planned |
 | Eval | Latency / VRAM profiler | planned |
 | Eval | Ablation matrix runner | planned |
@@ -103,7 +117,7 @@ ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS
 
 Elapsed time is from one run on the development machine; it is the only line that varies between runs (the rest was identical across two runs with the same seed). The script exits 0 when the assertion passes.
 
-Test suite: `.venv/bin/python -m pytest -q -rs` gave `70 passed, 2 skipped in 13.93s` with no dataset folder (the two real-data tests skip). Smoke: `.venv/bin/python scripts/smoke.py` exited 0 with `ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS`.
+Test suite: `.venv/bin/python -m pytest -q -rs` gave `77 passed, 2 skipped in 18.53s` with no dataset folder (the two real-data tests skip). Smoke: `.venv/bin/python scripts/smoke.py` exited 0 with `ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS`.
 
 Action-chunk heads too slow for the smoke budget are compared by `.venv/bin/python scripts/heads_compare.py` (same data, seed and metric; no assert). Output from one CPU run:
 
@@ -140,7 +154,20 @@ Findings from these runs:
 - Latent CEM is much worse than direct in every run (0/263 and 0/256 successes). A diagnostic on synthetic seed 0 (one-off script, not committed) showed the CEM search barely lowers the latent cost (demo 0.0299, init 0.8511, CEM 0.8315), so the local search from one draw does not reach the mode the goal lies in. The scorer is not being exploited. Hyperparameters were not tuned on the eval split.
 - The latent forward model is accurate on held-out windows (RMSE to the demo future state 0.08 synthetic, 0.16-0.18 real, vs 0.30 and 0.43 for persistence).
 
-Caveats: 3 seeds only, so sd is rough. Wilson CIs in the script treat windows as independent (windows from one episode are correlated). The latent is the proprioceptive future state, not image features. The dual-timestep ablation against tied timesteps was not run. pusht was not run because `data/pusht` is not in this checkout. Commands: `.venv/bin/python scripts/wam_modes_compare.py --dataset synthetic --seeds 0 1 2`, `... --dataset svla_so101_pickplace --obs state --seeds 0 1 2`, `... --dataset svla_so101_pickplace --obs image --seeds 0 1 2`. Training time per seed on one CPU thread: synthetic 35-98 s, svla state 18-28 s, svla image 326-534 s.
+Dual vs tied timesteps (`--tied-t` ablation: training uses t_video = t_action; same seeds, 3000 steps). Mode-A readout (direct, one draw), mean RMSE over seeds (mean ± sd, ddof=1):
+
+| training | synthetic (256 windows) | svla state (263 windows) |
+|---|---|---|
+| dual timestep (independent t_a, t_v) | 0.7115 ± 0.0246 | 0.3773 ± 0.0120 |
+| tied timestep (t_v = t_a) | 0.7185 ± 0.0106 | 0.4302 ± 0.0110 |
+
+Per-seed direct success (RMSE < tau) on svla: dual 56, 72, 62 of 263; tied 0, 1, 0 of 263. On synthetic the two are within one sd. On svla the tied model's mode-A readout is worse, but this does not isolate the effect of separate timesteps (see caveat below).
+
+Caveat: tied training breaks the mode-A readout. Mode A holds t_v = 0 while t_a sweeps, a state a tied-trained net never saw (tied training only sees t_v = t_a), so the mode-A gap is confounded by a train/test mismatch. Mode B (joint denoising, both times move together) is the on-distribution comparison.
+
+Tied-trained mode B and C from the same tied runs (svla state, 3 seeds, mean ± sd, ddof=1): mode B 0.3085 ± 0.0041, mode C 0.3529 ± 0.0139. Synthetic: mode B 0.6541 ± 0.0294, mode C 0.7455 ± 0.0780. Dual-trained, from the table above: svla mode B 0.3300 ± 0.0076, mode C 0.3279 ± 0.0064; synthetic mode B 0.6559 ± 0.0336, mode C 0.6926 ± 0.0447. On svla tied mode B is lower than dual (0.3085 vs 0.3300) and tied mode C is higher (0.3529 vs 0.3279); on synthetic the B and C differences are within one sd. Three seeds, not a tuned comparison. The `act_valid` fix in `dual_timestep_loss` does not change these runs: `wam_modes_compare.py` passes an all-true `act_valid`. Commands: `.venv/bin/python scripts/wam_modes_compare.py --dataset svla_so101_pickplace --obs state --seeds 0 1 2 [--tied-t]` and `... --dataset synthetic --seeds 0 1 2 [--tied-t]`.
+
+Caveats: 3 seeds only, so sd is rough. Wilson CIs in the script treat windows as independent (windows from one episode are correlated); McNemar p-values in the script (exact, per method vs direct) also treat windows as independent, so they are optimistic on real data. The latent is the proprioceptive future state, not image features. pusht was not run because `data/pusht` is not in this checkout. Commands: `.venv/bin/python scripts/wam_modes_compare.py --dataset synthetic --seeds 0 1 2`, `... --dataset svla_so101_pickplace --obs state --seeds 0 1 2`, `... --dataset svla_so101_pickplace --obs image --seeds 0 1 2`. Training time per seed on one CPU thread: synthetic 35-98 s, svla state 18-28 s, svla image 326-534 s.
 
 ## Real data
 
@@ -180,6 +207,14 @@ Results, 3 seeds (0, 1, 2). Normalised chunk RMSE on held-out episodes (svla: 10
 | pusht | state | 3000 | 0.5320 ± 0.0036 | 0.3799 ± 0.0034 | 0.2490 ± 0.0026 | L2 (3/3) | +0.347 ± 0.003 |
 | pusht | state | 800 | 0.5630 ± 0.0073 | 0.3871 ± 0.0062 | 0.2659 ± 0.0024 | L2 (3/3) | +0.327 ± 0.001 |
 | pusht | image (96→64) | 800 | 0.5421 ± 0.0508 | 0.3209 ± 0.0058 | 0.2679 ± 0.0184 | L2 (3/3) | +0.281 ± 0.007 |
+
+DiT flow head (`--head dit`, AdaLN-Zero `DiTFlowHead`), svla state, requested 3000 steps, 3 seeds. **DiT step-matched rerun: pending** (`--budget-s` raised so all seeds reach 3000 steps; to be run). The numbers below are not step-matched: the 150 s per-head wall-clock guard (`--budget-s`, default 150) stopped the DiT flow head early on seeds 0 and 1 (steps run: seed 0 1705/3000, seed 1 2675/3000, seed 2 3000/3000). L2 was retrained with the same seeds in this run and reproduces the first table row exactly (0.1857 ± 0.0017). Command: `.venv/bin/python scripts/train_real.py --dataset svla_so101_pickplace --obs state --head dit --steps 3000 --seeds 0 1 2`.
+
+| dataset | obs | steps | dit mean-of-K | L2 | dit best-of-K (oracle) | lower mean-of-K | multimodality excess |
+|---|---|---|---|---|---|---|---|
+| svla | state | 3000 (dit: 1705, 2675, 3000) | 0.2285 ± 0.0105 | 0.1857 ± 0.0017 | 0.1230 ± 0.0071 | L2 (3/3) | +0.394 ± 0.024 |
+
+Per seed (normalised chunk RMSE, mean of K=8 draws): dit 0.2391 / 0.2284 / 0.2181, L2 0.1867 / 0.1867 / 0.1837. The MLP flow head at 3000 steps (first table row) is 0.2859 ± 0.0061, so the DiT head has lower mean-of-K RMSE than the MLP flow head here, but it is still worse than L2 in every seed.
 
 Seed 0, svla state 3000 (the original README run, reproduced exactly): flow 0.2875, L2 0.1867, mean of the 8 flow draws 0.2237, best-of-K 0.1611.
 
@@ -224,7 +259,7 @@ Vision (800-step rows only, same budget): on svla, adding the up-camera leaves t
 
 Why L2 wins on RMSE here: flow's draws are spread out and best-of-K is much lower than mean-of-K, so the draws contain good actions but any single draw is far from the target. Averaging the 8 draws recovers part of the gap (svla seed 0: 0.2875 to 0.2237) but it stays above L2. The scoring is RMSE of one chunk, which rewards the conditional mean; that favours L2 by construction. A mode-seeking downstream or a coverage metric would score the flow draws differently. Whether the demonstrations are actually multimodal is not established by these runs.
 
-Protocol: `load_chunks` in `src/fastflow_wam/data/lerobot_state.py` splits whole episodes with a seeded permutation (val_frac 0.2, split seed 0). Windows are `observation.state[t]` (plus the camera frame at frame index `t` in image mode) to `action[t:t+8]`; windows that would cross an episode end are dropped. Normalisation (per-dim mean/std) comes from train-split frames only. H=8, batch 256, lr 2e-3, K=8 draws, 16 Euler steps. Hyperparameters were set once before the runs and not tuned on the val split. The 800-step cap was chosen after the first image run hit the 110 s per-head wall-clock guard (flow 997 steps, L2 1071); all runs reported in the table reached their step cap (800/800 or 3000/3000), so the guard truncated nothing. RMSE is in units of the train-split std over active dims and horizon steps. "best-of-K" uses ground truth, so it is an oracle.
+Protocol: `load_chunks` in `src/fastflow_wam/data/lerobot_state.py` splits whole episodes with a seeded permutation (val_frac 0.2, split seed 0). Windows are `observation.state[t]` (plus the camera frame at frame index `t` in image mode) to `action[t:t+8]`; windows that would cross an episode end are dropped. Normalisation (per-dim mean/std) comes from train-split frames only. H=8, batch 256, lr 2e-3, K=8 draws, 16 Euler steps. Hyperparameters were set once before the runs and not tuned on the val split. The 800-step cap was chosen after the first image run hit the 150 s per-head wall-clock guard (flow 997 steps, L2 1071); all six MLP rows reached their step cap (800/800 or 3000/3000), so the guard truncated nothing in those six MLP rows. The DiT runs are a separate case: seeds 0 and 1 were truncated (see the DiT section). RMSE is in units of the train-split std over active dims and horizon steps. "best-of-K" uses ground truth, so it is an oracle.
 
 Caveats:
 - Image mode uses one camera at 64x64 with a small encoder trained from scratch; no augmentation, no pretrained backbone, no tuning.
@@ -240,13 +275,16 @@ Caveats:
 
 ```
 src/fastflow_wam/
-  primitives/   sinusoidal time embedding
-  models/       conditioner, ChunkMLP velocity net, FlowMatchingHead, L2Head
-  data/         synthetic bimodal dataset; lerobot_state (state, optional camera row map); video (ffmpeg decode + cache)
-  models/vision.py   small conv image encoder
-  eval/         wilson_ci, mode_coverage, draw_rmse, multimodal (draw_split_excess)
-scripts/smoke.py
-scripts/train_real.py
+  primitives/   embeddings.py (sinusoidal time embedding); attention.py (MHA with RoPE and a functional KV cache)
+  models/       conditioner.py; velocity.py (ChunkMLP); heads.py (FlowMatchingHead, L2Head); dit.py (DiTVelocity, DiTFlowHead);
+                ddpm_head.py; ar_head.py (ARTokenHead); vision.py (ImageEncoder, conv stem)
+  world/        dual_timestep.py (JointWAMNet, dual_timestep_loss, tied_t ablation); modes.py (modes A-D); latent_cem.py
+  data/         synthetic.py (bimodal, 6/7-DoF padded); lerobot_state.py (state chunks, optional camera row map); video.py (ffmpeg decode + cache)
+  eval/         metrics.py (wilson_ci, mode_coverage, draw_rmse, mcnemar_exact, two_proportion_z); multimodal.py (draw_split_excess)
+scripts/smoke.py              L2 vs flow vs DDPM on synthetic data, asserts flow beats L2
+scripts/heads_compare.py      DiT flow vs AR tokens on synthetic data (no assert)
+scripts/train_real.py         --head flow | dit | l2 on LeRobot state or image data, held-out episodes
+scripts/wam_modes_compare.py  world-action modes A-D and selectors; McNemar and bootstrap; --tied-t ablation
 tests/
 ```
 

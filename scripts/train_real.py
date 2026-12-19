@@ -1,6 +1,7 @@
-"""Train FlowMatchingHead and L2Head on real LeRobot data; evaluate on held-out episodes (CPU, seeded).
+"""Train L2Head and one flow-type head on real LeRobot data; evaluate on held-out episodes (CPU, seeded).
 
   --dataset svla_so101_pickplace | pusht      --obs state | image      --seeds 0 [1 2 ...]
+  --head flow | dit | l2   flow = FlowMatchingHead (MLP), dit = DiTFlowHead (AdaLN-Zero), l2 = L2Head only
 
 obs=image adds a small conv encoder (trained end-to-end with each head) on one camera, decoded from the mp4 with
 ffmpeg and cached at --img-size under data/cache/. The episode split (seed 0, 40/10 for SO-101) is fixed; seeds
@@ -21,6 +22,7 @@ from fastflow_wam.data.lerobot_state import D_MAX, load_chunks, pad_action  # no
 from fastflow_wam.data.video import cached_frames  # noqa: E402
 from fastflow_wam.eval.metrics import draw_rmse  # noqa: E402
 from fastflow_wam.eval.multimodal import draw_split_excess  # noqa: E402
+from fastflow_wam.models.dit import DiTFlowHead  # noqa: E402
 from fastflow_wam.models.heads import FlowMatchingHead, L2Head  # noqa: E402
 from fastflow_wam.models.vision import ImageEncoder  # noqa: E402
 
@@ -34,13 +36,13 @@ H = 8
 BATCH, LR = 256, 2e-3
 K, SAMPLE_STEPS = 8, 16
 VIS_DIM = 128
-BUDGET_S = 150.0  # wall-clock guard per head, not the comparison budget (use --steps); steps run are printed
+FLOW_HEADS = {"flow": FlowMatchingHead, "dit": DiTFlowHead}
 
 
-def train(head, obs_fn, act, mask, emb, n, params, steps):
+def train(head, obs_fn, act, mask, emb, n, params, steps, budget_s):
     opt = torch.optim.Adam(params, lr=LR)
     t0, done, loss = time.time(), 0, float("nan")
-    while done < steps and time.time() - t0 < BUDGET_S:
+    while done < steps and time.time() - t0 < budget_s:
         idx = torch.randint(0, n, (BATCH,))
         step_loss = head.loss(obs_fn(idx), act[idx], mask[idx], emb[idx])
         opt.zero_grad()
@@ -57,33 +59,35 @@ def encode(obs_fn, n):
 
 @torch.no_grad()
 def evaluate(flow, l2, flow_obs, l2_obs, act, mask, emb, act_dim):
-    n, dim_names = flow_obs.shape[0], None
+    """flow=None (--head l2) scores only L2. Each head is scored on the obs features it was trained on."""
+    gt, mk = act.numpy(), mask.numpy()
+    ls = l2.sample(l2_obs, mask, emb).numpy()[:, None]  # [n,1,H,D]
+    out = {"l2": draw_rmse(ls, gt, mk).mean(), "dim_l2": np.sqrt(((ls - gt[:, None]) ** 2).mean((0, 1, 2)))}
+    if flow is None:
+        return out
+    n = gt.shape[0]
     torch.manual_seed(SPLIT_SEED + 1)
     rep = lambda x: x.repeat_interleave(K, 0)  # noqa: E731
     fs = flow.sample(rep(flow_obs), rep(mask), rep(emb), steps=SAMPLE_STEPS).reshape(n, K, H, D_MAX).numpy()
-    ls = l2.sample(l2_obs, mask, emb).numpy()[:, None]  # [n,1,H,D]; each head gets the features it was trained on
-    gt, mk = act.numpy(), mask.numpy()
     flow_draws = draw_rmse(fs, gt, mk)  # [n,K]
-    return {
+    out.update({
         "flow_mean_k": flow_draws.mean(),
         "flow_avg_pred": draw_rmse(fs.mean(1, keepdims=True), gt, mk).mean(),  # score the K-draw average chunk
         "flow_best_k": flow_draws.min(1).mean(),  # oracle: picks the draw closest to ground truth
-        "l2": draw_rmse(ls, gt, mk).mean(),
         "dim_flow": np.sqrt(((fs - gt[:, None]) ** 2).mean((0, 1, 2))),
-        "dim_l2": np.sqrt(((ls - gt[:, None]) ** 2).mean((0, 1, 2))),
         "mm": draw_split_excess(fs, act_dim=act_dim),
-        "dim_names": dim_names,
-    }
+    })
+    return out
 
 
 def run_seed(seed, data, args, steps_cap):
     torch.manual_seed(seed)
     tr, va = data["train"], data["val"]  # dicts: obs, act, mask, emb, rows, frames (image mode only)
-    act_dim = tr["act"].shape[-1]
     state_dim = tr["obs"].shape[1]
     out = {}
     heads, steps_run = {}, {}
-    for name, cls in (("L2", L2Head), ("flow", FlowMatchingHead)):
+    names = [("L2", L2Head)] + ([("flow", FLOW_HEADS[args.head])] if args.head != "l2" else [])
+    for name, cls in names:  # L2 first: its init and draws do not depend on --head
         torch.manual_seed(seed)
         enc = None
         if args.obs == "image":
@@ -91,18 +95,20 @@ def run_seed(seed, data, args, steps_cap):
         head = cls(obs_dim=state_dim + (VIS_DIM if enc else 0), H=H, D=D_MAX)
         obs_fn = make_obs_fn(tr, enc)
         params = list(head.parameters()) + (list(enc.parameters()) if enc else [])
-        steps_run[name] = train(head, obs_fn, tr["act"], tr["mask"], tr["emb"], len(tr["obs"]), params, steps_cap)
+        steps_run[name] = train(head, obs_fn, tr["act"], tr["mask"], tr["emb"], len(tr["obs"]), params, steps_cap,
+                                args.budget_s)
         head.eval()
         if enc:
             enc.eval()
         heads[name] = (head, make_obs_fn(va, enc))
-    flow, flow_obs = heads["flow"]
     l2, l2_obs = heads["L2"]
+    flow, flow_obs = heads.get("flow", (None, None))
+    n_val = len(va["obs"])
     with torch.no_grad():
-        v_flow, v_l2 = encode(flow_obs, len(va["obs"])), encode(l2_obs, len(va["obs"]))
-    res = evaluate(flow, l2, v_flow, v_l2, va["act"], va["mask"], va["emb"], len(DATASETS[args.dataset][2]))
-    out["res"], out["steps_run"] = res, steps_run
-    out["act_dim"] = act_dim
+        v_l2 = encode(l2_obs, n_val)
+        v_flow = encode(flow_obs, n_val) if flow is not None else None
+    out["res"] = evaluate(flow, l2, v_flow, v_l2, va["act"], va["mask"], va["emb"], len(DATASETS[args.dataset][2]))
+    out["steps_run"] = steps_run
     return out
 
 
@@ -131,10 +137,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", choices=sorted(DATASETS), default="svla_so101_pickplace")
     ap.add_argument("--obs", choices=["state", "image"], default="state")
+    ap.add_argument("--head", choices=["flow", "l2", "dit"], default="flow",
+                    help="flow = MLP flow matching, dit = AdaLN-Zero DiT flow matching, l2 = L2 only (both print L2)")
     ap.add_argument("--root", type=Path, default=None, help="dataset folder (default: data/<dataset>)")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0])
     ap.add_argument("--steps", type=int, default=3000)
     ap.add_argument("--img-size", type=int, default=64)
+    ap.add_argument("--budget-s", type=float, default=150.0,
+                    help="wall-clock guard per head in seconds; steps run are printed. Use --steps for step-matched runs")
     args = ap.parse_args()
     root = args.root or ROOT / "data" / args.dataset
     if not (root / "data").exists():
@@ -156,9 +166,9 @@ def main():
         total = json.loads((root / "meta" / "info.json").read_text())["total_frames"]
         assert frames_all.shape[0] == total, f"decoded {frames_all.shape[0]} frames, info.json says {total}"
     dim_names = DATASETS[args.dataset][2]
-    print(f"data={args.dataset} obs={args.obs} camera={DATASETS[args.dataset][1] if args.obs == 'image' else '-'} "
+    print(f"data={args.dataset} obs={args.obs} head={args.head} camera={DATASETS[args.dataset][1] if args.obs == 'image' else '-'} "
           f"H={H} K={K} sample_steps={SAMPLE_STEPS} split_seed={SPLIT_SEED} batch={BATCH} lr={LR} "
-          f"steps_cap={args.steps} budget={BUDGET_S:.0f}s/head seeds={args.seeds}")
+          f"steps_cap={args.steps} budget={args.budget_s:.0f}s/head seeds={args.seeds}")
     print(f"train windows={data['train']['n_windows']} val windows={data['val']['n_windows']} "
           f"(split by whole episodes, val_frac=0.2)")
     print()
@@ -166,18 +176,19 @@ def main():
     for seed in args.seeds:
         r = run_seed(seed, data, args, args.steps)
         runs.append(r)
-        res = r["res"]
-        print(f"seed={seed} steps: flow {r['steps_run']['flow'][0]}/{args.steps} (last loss "
-              f"{r['steps_run']['flow'][1]:.4f}), L2 {r['steps_run']['L2'][0]}/{args.steps} "
-              f"(last loss {r['steps_run']['L2'][1]:.4f})")
-        print(f"  {'normalised chunk RMSE (val)':<34}{'flow':>10}{'L2':>10}")
+        res, sr = r["res"], r["steps_run"]
+        print("seed=%d steps: " % seed + ", ".join(f"{n} {sr[n][0]}/{args.steps} (last loss {sr[n][1]:.4f})" for n in sr))
+        if args.head == "l2":
+            print(f"  normalised chunk RMSE (val), L2: {res['l2']:.4f}")
+            continue
+        print(f"  {'normalised chunk RMSE (val)':<34}{args.head:>10}{'L2':>10}")
         print(f"  {'mean over K=8 draws':<34}{res['flow_mean_k']:>10.4f}{res['l2']:>10.4f}")
         print(f"  {'RMSE of mean of K=8 draws':<34}{res['flow_avg_pred']:>10.4f}{'-':>10}")
         print(f"  {'best-of-K=8 (oracle)':<34}{res['flow_best_k']:>10.4f}{'-':>10}")
         mm = res["mm"]
-        print(f"  multimodality of flow draws: 2-means gain flow={mm['flow_gain']:.3f} "
+        print(f"  multimodality of {args.head} draws: 2-means gain {args.head}={mm['flow_gain']:.3f} "
               f"matched-Gaussian={mm['gauss_gain']:.3f} excess(median)={mm['excess_median']:+.3f}")
-        print(f"  per-dim RMSE  " + "  ".join(f"{n}: flow {f:.3f} L2 {l:.3f}"
+        print(f"  per-dim RMSE  " + "  ".join(f"{n}: {args.head} {f:.3f} L2 {l:.3f}"
                                              for n, f, l in zip(dim_names, res["dim_flow"], res["dim_l2"])))
     if len(runs) > 1:
         def ms(key):
@@ -185,11 +196,15 @@ def main():
             return f"{v.mean():.4f}+-{v.std(ddof=1):.4f}"
         print()
         print(f"over {len(runs)} seeds (mean+-std, ddof=1):")
-        print(f"  flow mean-of-K {ms('flow_mean_k')}   L2 {ms('l2')}   flow best-of-K {ms('flow_best_k')}")
-        ex = np.array([r["res"]["mm"]["excess_median"] for r in runs])
-        print(f"  multimodality excess(median) {ex.mean():+.3f}+-{ex.std(ddof=1):.3f}")
-        print("  lower mean-of-K RMSE per seed: " + ", ".join(
-            f"{s}:{'L2' if r['res']['l2'] < r['res']['flow_mean_k'] else 'flow'}" for s, r in zip(args.seeds, runs)))
+        if args.head == "l2":
+            print(f"  L2 {ms('l2')}")
+        else:
+            print(f"  {args.head} mean-of-K {ms('flow_mean_k')}   L2 {ms('l2')}   {args.head} best-of-K {ms('flow_best_k')}")
+            ex = np.array([r["res"]["mm"]["excess_median"] for r in runs])
+            print(f"  multimodality excess(median) {ex.mean():+.3f}+-{ex.std(ddof=1):.3f}")
+            print(f"  lower mean-of-K RMSE per seed: " + ", ".join(
+                f"{s}:{'L2' if r['res']['l2'] < r['res']['flow_mean_k'] else args.head}"
+                for s, r in zip(args.seeds, runs)))
     print(f"elapsed {time.time() - t0:.1f}s")
     return 0
 

@@ -13,6 +13,29 @@ def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, centre - half), min(1.0, centre + half)
 
 
+def mcnemar_exact(b: int, c: int) -> float:
+    """Exact two-sided McNemar test on discordant pairs: b = A right & B wrong, c = B right & A wrong.
+
+    Under H0 the discordant pairs are Binomial(b + c, 1/2). Returns the two-sided p-value (1.0 when b + c = 0).
+    """
+    n = b + c
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def two_proportion_z(x1: int, n1: int, x2: int, n2: int) -> tuple[float, float]:
+    """Pooled two-proportion z test: returns (z, two-sided p). A pooled proportion of 0 or 1 gives (0.0, 1.0)."""
+    if n1 <= 0 or n2 <= 0:
+        raise ValueError("n1 and n2 must be positive")
+    if x1 + x2 in (0, n1 + n2):
+        return 0.0, 1.0
+    p = (x1 + x2) / (n1 + n2)
+    z = (x1 / n1 - x2 / n2) / math.sqrt(p * (1 - p) * (1 / n1 + 1 / n2))
+    return z, math.erfc(abs(z) / math.sqrt(2))
+
+
 def mode_coverage(samples: np.ndarray, modes: np.ndarray, mask: np.ndarray, tol: float) -> dict:
     """samples [E,K,H,D], modes [E,2,H,D], mask [E,D] (active dims).
 

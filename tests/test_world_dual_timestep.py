@@ -56,3 +56,38 @@ def test_dual_timestep_loss_backprops_to_all_heads():
     total, la, lz = dual_timestep_loss(net, obs, act, z1, mask, emb, torch.ones(32, dtype=torch.bool))
     total.backward()
     assert net.a_out.weight.grad.abs().sum() > 0 and net.z_out.weight.grad.abs().sum() > 0
+
+
+class _RecordTimes(torch.nn.Module):
+    """Stands in for JointWAMNet: records the flow times it was called with and returns zero velocities."""
+
+    def __init__(self):
+        super().__init__()
+        self.t = None
+
+    def forward(self, a_t, t_a, z_t, t_v, obs, emb, mask):
+        self.t = (t_a.clone(), t_v.clone())
+        return torch.zeros_like(a_t), torch.zeros_like(z_t)
+
+
+def test_tied_t_makes_action_and_video_times_equal():
+    B, H, D, Z = 64, 4, 7, 4
+    torch.manual_seed(0)
+    obs, act, z1 = torch.randn(B, 3), torch.randn(B, H, D), torch.randn(B, Z)
+    mask, emb, valid = torch.ones(B, D, dtype=torch.bool), torch.zeros(B, dtype=torch.long), torch.ones(B, dtype=torch.bool)
+    net = _RecordTimes()
+    dual_timestep_loss(net, obs, act, z1, mask, emb, valid, tied_t=True)
+    assert torch.equal(net.t[0], net.t[1])
+    dual_timestep_loss(net, obs, act, z1, mask, emb, valid)  # default: independent draws
+    assert not torch.equal(net.t[0], net.t[1])
+
+
+def test_tied_t_keeps_latent_time_for_action_free_samples():
+    B, H, D, Z = 64, 4, 7, 4
+    torch.manual_seed(0)
+    obs, act, z1 = torch.randn(B, 3), torch.randn(B, H, D), torch.randn(B, Z)
+    mask, emb, valid = torch.ones(B, D, dtype=torch.bool), torch.zeros(B, dtype=torch.long), torch.zeros(B, dtype=torch.bool)
+    net = _RecordTimes()
+    dual_timestep_loss(net, obs, act, z1, mask, emb, valid, tied_t=True)
+    assert torch.all(net.t[0] == 0)  # no action loss, so the action stream is held at t_a = 0
+    assert not torch.all(net.t[1] == 0)  # latent stream keeps the shared draw

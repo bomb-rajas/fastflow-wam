@@ -10,6 +10,9 @@ Methods, all scored by RMSE of the chosen chunk vs the demonstrated chunk (norma
 Goal = the demonstration's own future state (privileged goal: selection measures goal reaching, not imitation).
 Success = RMSE < tau (synthetic 0.15, real 0.25; both fixed before running). CIs: Wilson over windows for success;
 paired bootstrap of the mean RMSE difference vs direct, clustered by episode (real) or by window (synthetic).
+McNemar exact p per method vs direct on per-window success: treats windows as independent, which they are not
+within an episode, so p is optimistic on real data.
+--tied-t (ablation): train with t_video = t_action (dual_timestep_loss tied_t=True) instead of independent times.
 Hyperparameters were set once before any run and not tuned on the eval split.
 """
 import argparse
@@ -26,7 +29,7 @@ import torch  # noqa: E402
 from fastflow_wam.data import lerobot_state  # noqa: E402
 from fastflow_wam.data import synthetic  # noqa: E402
 from fastflow_wam.data.video import cached_frames  # noqa: E402
-from fastflow_wam.eval.metrics import wilson_ci  # noqa: E402
+from fastflow_wam.eval.metrics import mcnemar_exact, wilson_ci  # noqa: E402
 from fastflow_wam.models.vision import ImageEncoder  # noqa: E402
 from fastflow_wam.world import latent_cem, modes  # noqa: E402
 from fastflow_wam.world.dual_timestep import JointWAMNet, dual_timestep_loss  # noqa: E402
@@ -111,7 +114,7 @@ def _tensors(d: dict) -> dict:
     return {k: torch.as_tensor(v) for k, v in d.items()}
 
 
-def train_net(net, d: dict, steps: int, obs_fn=None, extra_params=(), seed: int = 0) -> list:
+def train_net(net, d: dict, steps: int, obs_fn=None, extra_params=(), seed: int = 0, tied_t: bool = False) -> list:
     """Adam on dual_timestep_loss; every window is action-labelled here. Returns per-step total loss."""
     torch.manual_seed(seed)
     t = _tensors(d)
@@ -122,7 +125,7 @@ def train_net(net, d: dict, steps: int, obs_fn=None, extra_params=(), seed: int 
     for _ in range(steps):
         idx = torch.randint(0, n, (BATCH,))
         loss, _, _ = dual_timestep_loss(net, obs_fn(idx), t["act"][idx], t["z1"][idx], t["mask"][idx],
-                                        t["emb"][idx], always, P_END)
+                                        t["emb"][idx], always, P_END, tied_t=tied_t)
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -184,7 +187,7 @@ def run_seed(seed: int, tr: dict, ev: dict, dataset: str, args, frames) -> dict:
     net = JointWAMNet(obs_dim=state_dim + (VIS_DIM if enc else 0), Z=Z, H=H, D=D)
     t0 = time.time()
     losses = train_net(net, tr, args.steps, obs_fn=make_obs(trt, enc, frames),
-                       extra_params=list(enc.parameters()) if enc else (), seed=seed)
+                       extra_params=list(enc.parameters()) if enc else (), seed=seed, tied_t=args.tied_t)
     train_s = time.time() - t0
     net.eval()
     if enc:
@@ -195,16 +198,19 @@ def run_seed(seed: int, tr: dict, ev: dict, dataset: str, args, frames) -> dict:
 
 
 def summarise(res: dict, ev: dict, tau: float) -> list:
-    """Rows: (method, mean RMSE, diff CI vs direct, successes k, n, Wilson CI) for one seed."""
+    """Rows: (method, mean RMSE, diff CI vs direct, successes k, n, Wilson CI, McNemar p vs direct) for one seed."""
     clusters = ev["ep"]
     direct = res["direct"]
+    s_direct = direct < tau
     rows = []
     for m in METHODS:
         r = res[m]
-        k = int((r < tau).sum())
+        s = r < tau
+        k = int(s.sum())
         lo_w, hi_w = wilson_ci(k, len(r))
         dlo, dhi = paired_bootstrap_ci(r - direct, clusters, n_boot=2000, seed=0) if m != "direct" else (0.0, 0.0)
-        rows.append((m, float(r.mean()), (dlo, dhi), k, len(r), (lo_w, hi_w)))
+        p = mcnemar_exact(int((s_direct & ~s).sum()), int((~s_direct & s).sum())) if m != "direct" else 1.0
+        rows.append((m, float(r.mean()), (dlo, dhi), k, len(r), (lo_w, hi_w), p))
     return rows
 
 
@@ -215,6 +221,7 @@ def main():
     ap.add_argument("--root", type=Path, default=None)
     ap.add_argument("--seeds", type=int, nargs="+", default=[0])
     ap.add_argument("--steps", type=int, default=3000)
+    ap.add_argument("--tied-t", action="store_true", help="ablation: train with t_video = t_action")
     args = ap.parse_args()
     torch.set_num_threads(1)
     emb_id, camera, H = DATASETS[args.dataset]
@@ -236,7 +243,7 @@ def main():
                 return 0
             frames = torch.from_numpy(cached_frames(video, IMG, ROOT / "data" / "cache", f"{args.dataset}_{camera}"))
             frames = frames.permute(0, 3, 1, 2).contiguous()
-    print(f"dataset={args.dataset} obs={args.obs} H={H} tau={tau} steps={args.steps} batch={BATCH} lr={LR} "
+    print(f"dataset={args.dataset} obs={args.obs} H={H} tau={tau} steps={args.steps} tied_t={args.tied_t} batch={BATCH} lr={LR} "
           f"p_end={P_END} samples={SAMPLE_STEPS} best_of={N_BEST} cem={CEM_POP}x{CEM_ITERS} seeds={args.seeds}")
     summary = {m: [] for m in METHODS}
     for seed in args.seeds:
@@ -254,10 +261,12 @@ def main():
               f"last-loss={np.mean(out['losses'][-50:]):.4f} train={out['train_s']:.1f}s")
         print(f"  latent forward model (mode D) RMSE to demo future state: {res['_latent_rmse']:.4f}  "
               f"persistence (state_t as prediction): {res['_persistence_rmse']:.4f}")
-        print(f"  {'method':<12}{'mean RMSE':>10}{'diff vs direct, 95% CI':>26}{'success':>10}{'Wilson95 (windows)':>24}")
-        for m, mean, (dlo, dhi), k, n, (wlo, whi) in summarise(res, ev, tau):
+        print(f"  {'method':<12}{'mean RMSE':>10}{'diff vs direct, 95% CI':>26}{'success':>10}{'Wilson95 (windows)':>24}"
+              f"{'McNemar p':>11}")
+        for m, mean, (dlo, dhi), k, n, (wlo, whi), p in summarise(res, ev, tau):
             diff = "-" if m == "direct" else f"[{dlo:+.4f}, {dhi:+.4f}]"
-            print(f"  {m:<12}{mean:>10.4f}{diff:>26}{f'{k}/{n}':>10}{f'[{wlo:.3f}, {whi:.3f}]':>24}")
+            pv = "-" if m == "direct" else f"{p:.4f}"
+            print(f"  {m:<12}{mean:>10.4f}{diff:>26}{f'{k}/{n}':>10}{f'[{wlo:.3f}, {whi:.3f}]':>24}{pv:>11}")
             summary[m].append(mean)
     if len(args.seeds) > 1:
         print("\nmean RMSE over seeds (mean +- sd, ddof=1):")

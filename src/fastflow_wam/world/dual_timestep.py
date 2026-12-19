@@ -44,8 +44,9 @@ def sample_t(n: int, p_end: float = 0.3, device=None) -> torch.Tensor:
     return end * coin + (1 - end) * t
 
 
-def dual_timestep_loss(net, obs, act, z1, mask, emb, act_valid, p_end: float = 0.3):
-    """Independent t_a, t_v per sample. Samples with act_valid=False are action-free: t_a forced to 0, no action loss.
+def dual_timestep_loss(net, obs, act, z1, mask, emb, act_valid, p_end: float = 0.3, tied_t: bool = False):
+    """Independent t_a, t_v per sample. tied_t=True (ablation): t_v = t_a, one shared noise level per sample.
+    Samples with act_valid=False are action-free: t_a forced to 0, no action loss; with tied_t the latent keeps the shared t.
 
     Returns (total, action_loss, latent_loss); total = action_loss + latent_loss.
     """
@@ -53,8 +54,9 @@ def dual_timestep_loss(net, obs, act, z1, mask, emb, act_valid, p_end: float = 0
     m = mask[:, None, :].to(act.dtype)
     a1, a0 = act * m, torch.randn_like(act) * m
     z0 = torch.randn_like(z1)
-    ta = sample_t(B, p_end, obs.device) * act_valid.to(act.dtype)
-    tv = sample_t(B, p_end, obs.device)
+    t0 = sample_t(B, p_end, obs.device)  # drawn first so tied_t keeps the same RNG order as the independent path
+    ta = t0 * act_valid.to(act.dtype)
+    tv = t0 if tied_t else sample_t(B, p_end, obs.device)
     a_t = (1 - ta)[:, None, None] * a0 + ta[:, None, None] * a1
     z_t = (1 - tv)[:, None] * z0 + tv[:, None] * z1
     va, vz = net(a_t, ta, z_t, tv, obs, emb, mask)
