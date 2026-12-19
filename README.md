@@ -208,13 +208,13 @@ Results, 3 seeds (0, 1, 2). Normalised chunk RMSE on held-out episodes (svla: 10
 | pusht | state | 800 | 0.5630 ± 0.0073 | 0.3871 ± 0.0062 | 0.2659 ± 0.0024 | L2 (3/3) | +0.327 ± 0.001 |
 | pusht | image (96→64) | 800 | 0.5421 ± 0.0508 | 0.3209 ± 0.0058 | 0.2679 ± 0.0184 | L2 (3/3) | +0.281 ± 0.007 |
 
-DiT flow head (`--head dit`, AdaLN-Zero `DiTFlowHead`), svla state, requested 3000 steps, 3 seeds. **DiT step-matched rerun: pending** (`--budget-s` raised so all seeds reach 3000 steps; to be run). The numbers below are not step-matched: the 150 s per-head wall-clock guard (`--budget-s`, default 150) stopped the DiT flow head early on seeds 0 and 1 (steps run: seed 0 1705/3000, seed 1 2675/3000, seed 2 3000/3000). L2 was retrained with the same seeds in this run and reproduces the first table row exactly (0.1857 ± 0.0017). Command: `.venv/bin/python scripts/train_real.py --dataset svla_so101_pickplace --obs state --head dit --steps 3000 --seeds 0 1 2`.
+DiT flow head (`--head dit`, AdaLN-Zero `DiTFlowHead`), svla state, 3000 steps, 3 seeds, all seeds step-matched at 3000/3000 (`--budget-s 1e9` so the 150 s wall-clock guard cannot truncate). L2 was retrained with the same seeds and reproduces the first table row exactly (0.1857 ± 0.0017). Command: `.venv/bin/python scripts/train_real.py --dataset svla_so101_pickplace --obs state --head dit --steps 3000 --seeds 0 1 2 --budget-s 1e9`.
 
 | dataset | obs | steps | dit mean-of-K | L2 | dit best-of-K (oracle) | lower mean-of-K | multimodality excess |
 |---|---|---|---|---|---|---|---|
-| svla | state | 3000 (dit: 1705, 2675, 3000) | 0.2285 ± 0.0105 | 0.1857 ± 0.0017 | 0.1230 ± 0.0071 | L2 (3/3) | +0.394 ± 0.024 |
+| svla | state | 3000 | 0.2172 ± 0.0018 | 0.1857 ± 0.0017 | 0.1210 ± 0.0032 | L2 (3/3) | +0.390 ± 0.010 |
 
-Per seed (normalised chunk RMSE, mean of K=8 draws): dit 0.2391 / 0.2284 / 0.2181, L2 0.1867 / 0.1867 / 0.1837. The MLP flow head at 3000 steps (first table row) is 0.2859 ± 0.0061, so the DiT head has lower mean-of-K RMSE than the MLP flow head here, but it is still worse than L2 in every seed.
+The MLP flow head at 3000 steps (first table row) is 0.2859 ± 0.0061, so the DiT head has lower mean-of-K RMSE than the MLP flow head here, but L2 is still lower in every seed. An earlier run under the 150 s guard was truncated on seeds 0 and 1 (1705 and 2675 of 3000 steps, mean-of-K 0.2285 ± 0.0105); it is superseded by the step-matched numbers above.
 
 Seed 0, svla state 3000 (the original README run, reproduced exactly): flow 0.2875, L2 0.1867, mean of the 8 flow draws 0.2237, best-of-K 0.1611.
 
