@@ -37,7 +37,7 @@ Status: **done** = code written and a passing test covers it; **planned** = not 
 | Primitives | MHA + RoPE + KV cache (verified vs non-cached) | planned |
 | Primitives | RMSNorm / SwiGLU | planned |
 | Primitives | ViT patchifier | planned |
-| Models | Learned per-embodiment conditioner (ID embedding) | done (exercised by the masking and training tests; no dedicated test) |
+| Models | Learned per-embodiment conditioner (ID embedding) | done (`tests/test_conditioner.py`) |
 | Models | Velocity network `v(x_t, t, cond)` (MLP, not DiT) | done (`tests/test_masking.py`, `tests/test_flow.py`) |
 | Models | AdaLN-Zero DiT action expert | planned |
 | Action heads | Plain L2 regression | done (`tests/test_masking.py`, `tests/test_flow.py`) |
@@ -76,23 +76,27 @@ Command (run from the repo root, after the quickstart install):
 .venv/bin/python scripts/smoke.py
 ```
 
-Seed 0, device cpu, torch 2.16.0, 3000 Adam steps (lr 2e-3, batch 256) per head, 4096 training and 256 held-out observations (seed 1), 8 samples per observation, flow sampled with 16 Euler steps, mode tolerance 0.15 (RMS over active dims). Output is identical across repeated runs with the same seed.
+Setup: seed 0, 3000 Adam steps (lr 2e-3, batch 256) per head, 4096 training and 256 held-out observations (seed 1), 8 samples per observation, flow sampled with 16 Euler steps, mode tolerance 0.15 (RMS over active dims). The device is printed in the header (the script uses CUDA if available, otherwise CPU; these numbers are from the CPU run).
+
+Confidence intervals: the 8 draws of one observation share that observation, so they are clustered and not independent. The Wilson 95% CI is therefore computed over observations, n = 256. An observation counts as a success only if all 8 of its draws are within tol of one of the two modes (the "all draws" rule; the stricter of the two candidate rules). `mode_cov` is the separate per-observation mean over both modes.
+
+L2 baseline: its coverage of 0.000 is by construction, not a general finding. The two modes are exactly +base and -base with equal probability, so the MSE-optimal prediction is their mean (0), and L2 regresses to that mean and hits neither mode. This is a designed failure case; it says nothing about L2 on unimodal or real data.
 
 ```
 device=cpu seed=0 torch=2.16.0 steps=3000 batch=256 tol=0.15
   trained L2 (direct regression): final batch loss 0.3881
   trained flow matching (Euler, 16 steps): final batch loss 0.1507
 
-head                                       mode_cov  mean_dist   within_tol         Wilson95 CI
-L2 (direct regression)                        0.000     0.5662       0/2048      [0.000, 0.002]
-flow matching (Euler, 16 steps)               0.996     0.0654    2035/2048      [0.989, 0.996]
+head                                       mode_cov  mean_dist    obs_ok   Wilson95 CI (obs)
+L2 (direct regression)                        0.000     0.5662     0/256      [0.000, 0.015]
+flow matching (Euler, 16 steps)               0.996     0.0654   243/256      [0.915, 0.970]
 elapsed 8.1s
 ASSERT flow beats L2 (coverage gap >= 0.5, flow mean_dist <= 0.5 x L2): PASS
 ```
 
-Elapsed time is from one run on the development machine. The script exits 0 when the assertion passes.
+Elapsed time is from one run on the development machine; it is the only line that varies between runs (the rest was identical across two runs with the same seed). The script exits 0 when the assertion passes.
 
-Test suite: `.venv/bin/python -m pytest -q` gave `14 passed in 1.86s` on the development machine.
+Test suite: `.venv/bin/python -m pytest -q` gave `17 passed in 1.80s` on the development machine.
 
 ## Layout
 

@@ -18,6 +18,8 @@ def mode_coverage(samples: np.ndarray, modes: np.ndarray, mask: np.ndarray, tol:
 
     Distance is the RMS error over active elements. coverage = mean over observations of the
     fraction of the two modes hit by at least one sample within tol.
+    obs_ok = observations whose K draws are ALL within tol of some mode (the unit for Wilson CIs,
+    since draws of one observation are clustered and not independent).
     """
     m = mask.astype(float)[:, None, None, :]  # [E,1,1,D]
     sq = ((samples[:, :, None] - modes[:, None]) ** 2) * m[:, :, None]  # [E,K,2,H,D]
@@ -28,6 +30,6 @@ def mode_coverage(samples: np.ndarray, modes: np.ndarray, mask: np.ndarray, tol:
     return {
         "coverage": float(hit.mean()),
         "mean_nearest_dist": float(nearest.mean()),
-        "within_tol_k": int((nearest < tol).sum()),
-        "within_tol_n": int(nearest.size),
+        "obs_ok_k": int((nearest < tol).all(axis=1).sum()),
+        "obs_n": int(nearest.shape[0]),
     }

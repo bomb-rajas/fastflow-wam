@@ -11,7 +11,7 @@ def fm_interpolate(x0: torch.Tensor, x1: torch.Tensor, t: torch.Tensor):
 
 
 def _masked_mean(se: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
-    return (se * m).sum() / (m.expand_as(se).sum())
+    return (se * m).sum() / m.expand_as(se).sum().clamp_min(1)
 
 
 class FlowMatchingHead(nn.Module):
@@ -24,7 +24,7 @@ class FlowMatchingHead(nn.Module):
         m = mask[:, None, :].to(action.dtype)
         x1 = action * m
         x0 = torch.randn_like(x1) * m
-        t = torch.sigmoid(torch.randn(x1.shape[0]))  # logit-normal t
+        t = torch.sigmoid(torch.randn(x1.shape[0], device=action.device))  # logit-normal t
         x_t, u = fm_interpolate(x0, x1, t)
         v = self.net(x_t, t, obs, emb, mask)
         return _masked_mean((v - u) ** 2, m)
@@ -32,10 +32,10 @@ class FlowMatchingHead(nn.Module):
     @torch.no_grad()
     def sample(self, obs, mask, emb, steps: int = 16):
         m = mask[:, None, :].to(obs.dtype)
-        x = torch.randn(obs.shape[0], self.H, self.D, dtype=obs.dtype) * m
+        x = torch.randn(obs.shape[0], self.H, self.D, dtype=obs.dtype, device=obs.device) * m
         dt = 1.0 / steps
         for i in range(steps):
-            t = torch.full((obs.shape[0],), i * dt, dtype=obs.dtype)
+            t = torch.full((obs.shape[0],), i * dt, dtype=obs.dtype, device=obs.device)
             x = x + dt * self.net(x, t, obs, emb, mask)  # explicit Euler
         return x * m
 
@@ -49,8 +49,8 @@ class L2Head(nn.Module):
         self.net = ChunkMLP(obs_dim, H, D, n_emb, hidden)
 
     def _pred(self, obs, mask, emb):
-        z = torch.zeros(obs.shape[0], self.H, self.D, dtype=obs.dtype)
-        return self.net(z, torch.zeros(obs.shape[0], dtype=obs.dtype), obs, emb, mask)
+        z = torch.zeros(obs.shape[0], self.H, self.D, dtype=obs.dtype, device=obs.device)
+        return self.net(z, torch.zeros(obs.shape[0], dtype=obs.dtype, device=obs.device), obs, emb, mask)
 
     def loss(self, obs, action, mask, emb):
         m = mask[:, None, :].to(action.dtype)
