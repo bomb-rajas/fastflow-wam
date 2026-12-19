@@ -48,8 +48,8 @@ Status: **done** = code written and a passing test covers it; **planned** = not 
 | Cross-embodiment | Pad to D_max with binary `action_mask` on noise, loss and targets (exact zero grad on inactive dims) | done (`tests/test_masking.py`) |
 | Cross-embodiment | Conditioning ablations (naive pad / soft prompts / separate stems) | planned |
 | Cross-embodiment | Per-embodiment normalization | planned |
-| World-action | Modes A (direct readout), B, C (best-of-N value), D (latent CEM), adaptive gate | planned |
-| World-action | Dual timestep (t_video, t_action) | planned |
+| World-action | Modes A (direct readout), B (joint video+action), C (imagine-then-infer), D (action-conditioned latent), best-of-16 and latent CEM selectors; adaptive gate planned | done for A-D and both selectors (`tests/test_world_modes.py`, `tests/test_world_selectors.py`); measured below |
+| World-action | Dual timestep (independent t_video, t_action noise levels, MLP not DiT; t=0 is noise, t=1 is clean) | done (`tests/test_world_dual_timestep.py`); measured below |
 | Data | Synthetic bimodal two-embodiment dataset (6-DoF / 7-DoF padded to 7) | done (`tests/test_data_eval.py`) |
 | Data | LeRobotDataset v3 adapter, state-only (SO-101, episode split, train-only normalisation) | done (`tests/test_lerobot_state.py`) |
 | Data | LeRobotDataset v3 adapter, single-camera video frames (ffmpeg decode, 64x64 cache) | done (`tests/test_video.py`, `tests/test_lerobot_state.py`) |
@@ -116,6 +116,31 @@ DiT flow matching (Euler, 16 steps)               0.996     0.0290   255/256    
 AR action tokens (256 bins, KV-cached sampling)    0.990     0.0683   186/256      [0.669, 0.778]
 elapsed 343.0s
 ```
+
+## World-action modes (measured)
+
+Script: `scripts/wam_modes_compare.py`. Small MLP and conv encoder, not the DiT. 3000 steps, seeds 0-2, batch 256. Each eval window gets an equal budget of 16 scored candidates (best-of-16 and oracle-16 draw 16 mode-A chunks; CEM uses 8 x 2 iterations seeded from one draw). Success means RMSE < tau (0.15 synthetic, 0.25 real; fixed before running).
+
+Goal caveat: the selectors score candidates against the demonstration's own future state (privileged goal). Selection therefore measures goal reaching, not imitation, and the numbers below are an upper bound for what a goal-conditioned selector could do, not a deployable policy.
+
+Mean RMSE over seeds (mean ± sd, ddof=1), chunk RMSE in normalised units:
+
+| Method | synthetic (bimodal, 256 windows) | svla state (263 windows) | svla image 64px (263 windows) |
+|---|---|---|---|
+| direct (1 mode-A draw) | 0.7115 ± 0.0246 | 0.3773 ± 0.0120 | 0.3061 ± 0.0037 |
+| mode B (joint denoising) | 0.6559 ± 0.0336 | 0.3300 ± 0.0076 | 0.2781 ± 0.0005 |
+| mode C (imagine-then-infer) | 0.6926 ± 0.0447 | 0.3279 ± 0.0064 | 0.2702 ± 0.0038 |
+| best-of-16 (latent score) | 0.1503 ± 0.0090 | 0.2759 ± 0.0025 | 0.2591 ± 0.0061 |
+| CEM-16 (latent) | 0.9138 ± 0.0166 | 0.6032 ± 0.0106 | 0.5680 ± 0.0006 |
+| oracle-16 (uses the answer) | 0.1121 ± 0.0038 | 0.2228 ± 0.0052 | 0.2060 ± 0.0014 |
+
+Findings from these runs:
+- Best-of-16 beats direct in every seed on all three datasets. Paired episode-clustered bootstrap CIs of the difference exclude 0 (per-seed intervals are printed by the script).
+- Modes B and C beat direct on the real data in every seed. On synthetic data their CIs cross 0 in 4 of the 6 seed-method pairs, so the gain there is small and not established.
+- Latent CEM is much worse than direct in every run (0/263 and 0/256 successes). A diagnostic on synthetic seed 0 (one-off script, not committed) showed the CEM search barely lowers the latent cost (demo 0.0299, init 0.8511, CEM 0.8315), so the local search from one draw does not reach the mode the goal lies in. The scorer is not being exploited. Hyperparameters were not tuned on the eval split.
+- The latent forward model is accurate on held-out windows (RMSE to the demo future state 0.08 synthetic, 0.16-0.18 real, vs 0.30 and 0.43 for persistence).
+
+Caveats: 3 seeds only, so sd is rough. Wilson CIs in the script treat windows as independent (windows from one episode are correlated). The latent is the proprioceptive future state, not image features. The dual-timestep ablation against tied timesteps was not run. pusht was not run because `data/pusht` is not in this checkout. Commands: `.venv/bin/python scripts/wam_modes_compare.py --dataset synthetic --seeds 0 1 2`, `... --dataset svla_so101_pickplace --obs state --seeds 0 1 2`, `... --dataset svla_so101_pickplace --obs image --seeds 0 1 2`. Training time per seed on one CPU thread: synthetic 35-98 s, svla state 18-28 s, svla image 326-534 s.
 
 ## Real data
 
